@@ -1,0 +1,64 @@
+.vscode/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+
+# MJLab / training generated files
+.warp_cache/
+MUJOCO_LOG.TXT
+logs/
+runs/
+wandb/
+model/
+models/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+events.out.tfevents.*
+
+# Zh-db local runtime data and exports
+db-data/
+db-download/
+
+# Local media / temporary analysis output
+_tmp_video_frames/
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Local compressed backups / generated archives
+*.zip
+*.7z
+*.rar
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+
+# --- local scratch that must never be published -------------------------------
+# corrupted/duplicated copies kept during debugging
+*.corrupt
+mujoco/run/go2w_native/config/course_profiles.py.bak_dup
+mujoco/run/go2w_native/terrain.py.bak_dup
+mujoco/run/go2w_native/terrain.py.bak_dupcheck
+# generated audit output and terrain previews
+obstacle_block_check.txt
+mujoco/run/generated/
+# local smoke-test run directories inside the mirror tree
+mujoco/mjlab/run/
+# Triplicated Go2W visual meshes (~95 MB each, 1.9M triangles).
+# The canonical copy lives in mujoco/run/go2w/meshes/dae and is committed;
+# the mirror tree and sim2sim reuse the same asset package from disk, so their
+# copies are not published (they would add ~200 MB of identical data).
+/mujoco/mjlab/go2w/meshes/dae/
+/mujoco/sim2sim/go2w/meshes/dae/
