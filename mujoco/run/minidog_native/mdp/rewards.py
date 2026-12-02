@@ -63,7 +63,11 @@ def _stable_course_completion(
         & (command[:, 0] > command_threshold)
         & (relative_height > min_relative_height)
         & (tilt < max_tilt)
-        & (forward_velocity > min_forward_velocity)
+        & (
+            (forward_velocity > min_forward_velocity)
+            if min_forward_velocity > 0.0
+            else torch.ones_like(forward_velocity, dtype=torch.bool)
+        )
         & (vertical_velocity < max_vertical_velocity)
         & (
             (~collision_seen)
@@ -76,16 +80,59 @@ def _stable_course_completion(
     )
 
 
-def _contact_flags(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+def _contact_flags(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    asset_cfg: SceneEntityCfg | None = None,
+) -> torch.Tensor:
+    """Per-foot contact flags, reordered to match the caller's foot asset.
+
+    ContactSensor columns follow MuJoCo model body order (find_bodies with
+    preserve_order=False).  Rewards that zip these columns against an asset's
+    body_ids need them in that asset's order.  Pass ``asset_cfg`` to align to
+    its body_names; without it the columns are aligned to the sensor's cfg
+    pattern order (the contract order used by aggregate/positional callers).
+    """
     from mjlab.sensor import ContactSensor
 
     sensor: ContactSensor = env.scene[sensor_name]
     found = (sensor.data.found > 0).float()
+    num_slots = max(int(getattr(sensor.cfg, "num_slots", 1)), 1)
+    if found.ndim == 2 and num_slots > 1:
+        found = found.view(found.shape[0], -1, num_slots)
     while found.ndim > 2:
         found = torch.mean(found, dim=-1)
     if found.ndim == 1:
         found = found.unsqueeze(-1)
+    if asset_cfg is not None:
+        order = _column_order_for_names(sensor, asset_cfg.body_names)
+    else:
+        order = _contract_column_order(sensor)
+    if order is not None:
+        found = found[:, order]
     return found
+
+
+def _column_order_for_names(sensor, names) -> list[int] | None:
+    """Permute contact columns from model order to the given body-name order.
+
+    Returns None when ``names`` is not a permutation of the sensor's resolved
+    primaries (e.g. a regex pattern that expands to a different count), so the
+    caller keeps the raw model order rather than indexing out of range.
+    """
+    if isinstance(names, str):
+        names = (names,)
+    names = tuple(names)
+    primary = sensor.primary_names
+    if len(names) != len(primary) or set(names) != set(primary):
+        return None
+    position = {name: i for i, name in enumerate(primary)}
+    return [position[name] for name in names]
+
+
+def _contract_column_order(sensor) -> list[int] | None:
+    """Permute contact columns from MuJoCo model order to the cfg pattern order."""
+    return _column_order_for_names(sensor, sensor.cfg.primary.pattern)
 
 
 def _course_collision_free(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -314,6 +361,12 @@ class plum_foothold:
     the wheel axle positions, so a forward walk on the lower floor cannot count
     as a successful plum-blossom crossing.  The wheel radius converts the axle
     position reported by the foot body into a contact height.
+
+    Success is judged in two places: the exit frame (height, tilt, forward speed,
+    support contact, held for ``exit_hold_steps``) and the whole crossing
+    (running height/tilt extrema).  The second one exists because a single-frame
+    test cannot distinguish a crossed course from a belly crawl that reached the
+    far platform.
     """
 
     def __init__(self, cfg, env: ManagerBasedRlEnv):
@@ -354,9 +407,42 @@ class plum_foothold:
         env._plum_edge_hits = self.edge_hits
         env._plum_overhang = self.overhang
         self.exit_stable_steps = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        # High-water mark for diagnostics: the running counter drops back to 0
+        # once the robot rolls off the exit platform, so the final value cannot
+        # answer "how long did it hold?".
+        self.exit_stable_max = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self.block_contact_steps = torch.zeros((env.num_envs, 6), dtype=torch.long, device=env.device)
         self.block_hold_steps = 2  # 40 ms prevents one-frame grazing contacts.
-        self.exit_hold_steps = 3  # 60 ms at the 50 Hz policy rate.
+        # 0.5 s at the 50 Hz policy rate.  The previous 3-step (60 ms) window
+        # certified a crossing on a single lucky frame; the recorded L6 policy
+        # scored 0.84 while its belly was dragging along the stone tops, and a
+        # short window cannot tell a stand from a moment of balance.
+        self.exit_hold_steps = 25
+        # Posture over the *whole* crossing, not only at the exit.  The exit test
+        # samples one instant, so a robot that reaches the platform after crawling
+        # across the stones still passed it.  These are running extrema over the
+        # section between the platforms (root height is measured above
+        # ``env_origins.z``, i.e. above the platform/stone tops, where the nominal
+        # standing height is 0.408 m).  ``posture_seen`` marks episodes that
+        # actually entered that section, so robots that never left the entry
+        # platform do not pollute the metric.
+        self.min_height_over_course = torch.full((env.num_envs,), 1.0e3, device=env.device)
+        self.max_tilt_over_course = torch.zeros(env.num_envs, device=env.device)
+        self.posture_seen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        # Gait metrics.  ``Metrics/air_time_mean`` is the conditional mean of the
+        # *current* air time over the feet that happen to be in the air (about half
+        # a flight duration) and says nothing about how many wheels support the
+        # robot, so it cannot distinguish stepping from a four-wheel wedge.
+        self.metric_steps = torch.zeros(env.num_envs, device=env.device)
+        self.metric_contact_steps = torch.zeros(env.num_envs, device=env.device)
+        self.metric_support_lt2_steps = torch.zeros(env.num_envs, device=env.device)
+        self.foot_air_steps = torch.zeros((env.num_envs, 4), dtype=torch.long, device=env.device)
+        self.foot_max_air_steps = torch.zeros((env.num_envs, 4), dtype=torch.long, device=env.device)
+        # Completed-step counter (see ``__call__``): per-episode count of landings
+        # that follow a real flight, accumulated only between the platforms.
+        # Diagnostics only -- exported for the training log and ``play_plum``.
+        self.step_count = torch.zeros(env.num_envs, device=env.device)
+        env._plum_step_count = self.step_count
         env._plum_course_success = self.course_success
         env._plum_course_rewarded = self.course_rewarded
         env._plum_blocks_completed = self.blocks_completed
@@ -415,6 +501,21 @@ class plum_foothold:
         max_vertical_speed: float = 0.50,
         wheel_radius: float = 0.0,
         require_all_stones: bool = True,
+        # P0 exit criteria.  The nominal standing root height above the course is
+        # 0.408 m (MuJoCo FK on ``go2w_description.xml``), so 0.30 m is a 26%
+        # crouch: it rejects a belly/side-wedge crossing without demanding a tall
+        # stance.  ``0.14`` accepted a body 0.14 m above the stone tops, which is
+        # below the 0.172 m wheel diameter, i.e. exactly the crawl in the video.
+        exit_min_height: float = 0.30,
+        exit_max_tilt: float = 0.45,
+        # Same two quantities over the whole crossing.  The floor is looser than at
+        # the exit (0.22 m) because a legitimate crouch during a 0.20 m step is
+        # deeper than a stand on the platform.
+        posture_min_height: float = 0.22,
+        posture_max_tilt: float = 0.45,
+        # A diagnostic "step" is a landing after at least this much flight; a
+        # contact flicker or a wheel resting on a cube is not a step.
+        step_min_air_time: float = 0.10,
     ) -> torch.Tensor:
         terrain = getattr(env.scene, "terrain", None)
         names = [] if terrain is None or terrain.cfg.terrain_generator is None else list(
@@ -443,7 +544,7 @@ class plum_foothold:
 
         asset: Entity = env.scene[asset_cfg.name]
         foot_pos = asset.data.body_link_pos_w[:, asset_cfg.body_ids, :]
-        contact = _contact_flags(env, sensor_name)[:, : foot_pos.shape[1]] > 0.0
+        contact = _contact_flags(env, sensor_name, asset_cfg)[:, : foot_pos.shape[1]] > 0.0
         plum_mask = terrain.terrain_types == names.index("rough_plum_blossom")
         num_rows = max(int(terrain.terrain_origins.shape[0]), 2)
         difficulty = terrain.terrain_levels.float() / float(num_rows - 1)
@@ -477,6 +578,97 @@ class plum_foothold:
         # a robot that had never left the spawn platform.  Stones only exist in
         # the open span between the two platforms.
         platform_half = platform_width / 2.0
+        # --- P0: posture over the whole crossing + gait metrics ---------------
+        # ``env_origins.z`` is the platform top, which is flush with the stone tops
+        # on every row, so ``root_rel_z`` is the body height above the course.
+        root_x_local = asset.data.root_link_pos_w[:, 0] - env.scene.env_origins[:, 0]
+        root_rel_z = asset.data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
+        root_tilt = torch.linalg.vector_norm(asset.data.projected_gravity_b[:, :2], dim=1)
+        # The window ends at the near edge of the exit platform: past that the
+        # robot has completed the stone section and may legitimately drive off the
+        # far end of the platform, which must not retroactively fail the crossing.
+        exit_platform_edge = exit_center_x - platform_half
+        track = (
+            plum_mask
+            & active_course
+            & (root_x_local > platform_half + 0.02)
+            & (root_x_local < exit_platform_edge)
+        )
+        # In-place updates keep the ``env._plum_*`` aliases below valid.
+        self.min_height_over_course.copy_(
+            torch.where(
+                track,
+                torch.minimum(self.min_height_over_course, root_rel_z),
+                self.min_height_over_course,
+            )
+        )
+        self.max_tilt_over_course.copy_(
+            torch.where(
+                track,
+                torch.maximum(self.max_tilt_over_course, root_tilt),
+                self.max_tilt_over_course,
+            )
+        )
+        self.posture_seen |= track
+        posture_ok = (~self.posture_seen) | (
+            (self.min_height_over_course >= float(posture_min_height))
+            & (self.max_tilt_over_course <= float(posture_max_tilt))
+        )
+        # Gait metrics, accumulated only between the platforms.  A rolling
+        # crossing has one wheel in flight at a time, i.e.
+        # ``support_lt2_frac`` near 0 and a short per-foot max air time; a belly
+        # crawl that keeps three or four wheels wedged on cube sides has almost no
+        # flight at all but is *supported* by nothing, which is what
+        # ``plum_airborne`` now checks with the contact normal.
+        track_f = track.float()
+        contact_any = contact.any(dim=1)
+        support_count = contact.float().sum(dim=1)
+        self.metric_steps.copy_(self.metric_steps + track_f)
+        self.metric_contact_steps.copy_(
+            self.metric_contact_steps + track_f * contact_any.float()
+        )
+        self.metric_support_lt2_steps.copy_(
+            self.metric_support_lt2_steps + track_f * (support_count < 2).float()
+        )
+        if contact.shape[1] == self.foot_air_steps.shape[1]:
+            self.foot_air_steps.copy_(
+                torch.where(
+                    contact,
+                    torch.zeros_like(self.foot_air_steps),
+                    self.foot_air_steps + 1,
+                )
+            )
+            self.foot_max_air_steps.copy_(
+                torch.maximum(self.foot_max_air_steps, self.foot_air_steps)
+            )
+            # A "step" is a landing after a real flight (>= 0.10 s), counted only
+            # between the platforms.  A rolling or belly crossing has almost no
+            # flight and therefore almost no step events, which is exactly the
+            # distinction the reference gait needs: stepping, not groping.
+            try:
+                step_sensor = env.scene[sensor_name]
+                first_contact = step_sensor.compute_first_contact(float(env.step_dt))
+                last_air = step_sensor.data.last_air_time
+            except (KeyError, AttributeError, RuntimeError):
+                first_contact = None
+                last_air = None
+            if isinstance(first_contact, torch.Tensor) and isinstance(last_air, torch.Tensor):
+                count = min(int(first_contact.shape[1]), int(last_air.shape[1]))
+                steps = (
+                    first_contact[:, :count]
+                    & (last_air[:, :count] >= float(step_min_air_time))
+                ).float().sum(dim=1)
+                self.step_count.copy_(self.step_count + steps * track_f)
+        metric_steps = self.metric_steps.clamp_min(1.0)
+        env._plum_min_height = self.min_height_over_course
+        env._plum_max_tilt = self.max_tilt_over_course
+        env._plum_posture_seen = self.posture_seen
+        env._plum_posture_ok = posture_ok
+        env._plum_contact_frac = self.metric_contact_steps / metric_steps
+        env._plum_support_lt2_frac = self.metric_support_lt2_steps / metric_steps
+        env._plum_foot_air_max = (
+            self.foot_max_air_steps.max(dim=1).values.float() * float(env.step_dt)
+        )
         course_span = (
             (foot_pos_local[:, :, 0] > platform_half + 0.02)
             & (foot_pos_local[:, :, 0] < exit_center_x - platform_half - 0.02)
@@ -603,6 +795,8 @@ class plum_foothold:
             # success channel reported 0.
             min_forward_velocity=0.0,
             require_timeout_free=False,
+            min_relative_height=float(exit_min_height),
+            max_tilt=float(exit_max_tilt),
         )
         # Rows below ``course_start_difficulty`` contain no course at all: the
         # terrain generator returns a plain rough patch there (its own "warm-up
@@ -622,6 +816,12 @@ class plum_foothold:
             torch.zeros_like(self.exit_stable_steps),
         )
         stable_exit = self.exit_stable_steps >= self.exit_hold_steps
+        self.exit_stable_max = torch.maximum(self.exit_stable_max, self.exit_stable_steps)
+        # Diagnostics only (read by scripts/play_plum.py): how close a crossing
+        # came to the hold.  ``reached=1`` with ``exit_steps<hold`` is a robot
+        # that ran off the far edge of the exit platform before the hold elapsed.
+        env._plum_exit_steps = self.exit_stable_max
+        env._plum_exit_hold_steps = self.exit_hold_steps
         # The six stones form two staggered rows of three.  Requiring all six
         # forces a serpentine path across both rows, which made the success rate
         # identically zero; a legitimate crossing follows one complete row.
@@ -632,13 +832,20 @@ class plum_foothold:
         # stable arrival at the exit is the only meaningful success check.  This
         # is what makes row 0 learnable instead of an automatic failure.
         route_done = route_done | solid_row
-        self.course_success[:] = plum_mask & torch.where(
+        # ``posture_ok`` is the P0 addition: a crossing only counts if the body
+        # never dropped below ``posture_min_height`` and never tilted past
+        # ``posture_max_tilt`` between the platforms.  Without it the 0.84 success
+        # rate of the recorded policy included belly crawls that no judge would
+        # accept.
+        self.course_success[:] = plum_mask & posture_ok & torch.where(
             active_course,
             route_done,
             torch.ones_like(active_course),
         ) & stable_exit
         # Reward channel: the same event, minus the course-free warm-up rows.
-        self.course_rewarded[:] = plum_mask & route_done & active_course & stable_exit
+        self.course_rewarded[:] = (
+            plum_mask & posture_ok & route_done & active_course & stable_exit
+        )
         # Keep the completed event available to curriculum callbacks before
         # RewardManager.reset() clears this term's episode state.
         env._obstacle_course_success = getattr(
@@ -655,6 +862,16 @@ class plum_foothold:
         self.course_success[env_ids] = False
         self.block_contact_steps[env_ids] = 0
         self.exit_stable_steps[env_ids] = 0
+        self.exit_stable_max[env_ids] = 0
+        self.min_height_over_course[env_ids] = 1.0e3
+        self.max_tilt_over_course[env_ids] = 0.0
+        self.posture_seen[env_ids] = False
+        self.metric_steps[env_ids] = 0.0
+        self.metric_contact_steps[env_ids] = 0.0
+        self.metric_support_lt2_steps[env_ids] = 0.0
+        self.foot_air_steps[env_ids] = 0
+        self.foot_max_air_steps[env_ids] = 0
+        self.step_count[env_ids] = 0.0
 
 
 class course_completion:
@@ -861,7 +1078,7 @@ def base_height_l2(
         ground_z = env.scene.env_origins[:, 2]
     if support_sensor is not None and foot_asset_cfg is not None:
         try:
-            contact = _contact_flags(env, support_sensor)
+            contact = _contact_flags(env, support_sensor, foot_asset_cfg)
         except (KeyError, AttributeError):
             contact = None
         if contact is not None:
@@ -1214,7 +1431,7 @@ def foot_clearance(
     if asset_cfg is None:
         asset_cfg = SceneEntityCfg("robot", body_names=("FL_foot", "FR_foot", "RL_foot", "RR_foot"), preserve_order=True)
     _, active = _command_activity(env, command_name, command_threshold)
-    contact = _contact_flags(env, sensor_name)
+    contact = _contact_flags(env, sensor_name, asset_cfg)
     _, foot_pos, foot_vel = _foot_body_state(env, asset_cfg)
     if hasattr(env.scene, "env_origins") and env.scene.env_origins is not None:
         ground_z = env.scene.env_origins[:, 2].unsqueeze(1)
@@ -1267,11 +1484,15 @@ class foot_swing_height:
             ground_z = torch.zeros(env.num_envs, 1, device=env.device)
         clearance = foot_pos[:, :, 2] - ground_z
 
-        contact = _contact_flags(env, sensor_name)[:, : clearance.shape[1]]
+        contact = _contact_flags(env, sensor_name, asset_cfg)[:, : clearance.shape[1]]
         in_air = contact <= 0.0
         self.peak_heights = torch.where(in_air, torch.maximum(self.peak_heights, clearance), self.peak_heights)
 
-        first_contact = sensor.compute_first_contact(dt=env.step_dt)[:, : clearance.shape[1]]
+        first_contact = sensor.compute_first_contact(dt=env.step_dt)
+        order = _column_order_for_names(sensor, asset_cfg.body_names)
+        if order is not None:
+            first_contact = first_contact[:, order]
+        first_contact = first_contact[:, : clearance.shape[1]]
         normalized_error = self.peak_heights / max(target_height, 1.0e-6) - 1.0
         cost = torch.mean(torch.square(normalized_error) * first_contact.float(), dim=1) * active.float()
 
@@ -1292,7 +1513,7 @@ def foot_slip(
     if asset_cfg is None:
         asset_cfg = SceneEntityCfg("robot", body_names=("FL_foot", "FR_foot", "RL_foot", "RR_foot"), preserve_order=True)
     _, active = _command_activity(env, command_name, command_threshold)
-    contact = _contact_flags(env, sensor_name)
+    contact = _contact_flags(env, sensor_name, asset_cfg)
     _, _, foot_vel = _foot_body_state(env, asset_cfg)
     contact = contact[:, : foot_vel.shape[1]]
     slip_speed = torch.norm(foot_vel[:, :, :2], dim=2)
@@ -1340,6 +1561,37 @@ def leg_mirror(
         _, active = _command_activity(env, command_name, command_threshold)
         reward = reward * active.float()
     return reward
+
+
+def hip_lean_l2(
+    env: ManagerBasedRlEnv,
+    deadband: float = 0.05,
+    asset_cfg: SceneEntityCfg | None = None,
+) -> torch.Tensor:
+    """Penalise common-mode hip deflection (both legs of a pair leaning to one side).
+
+    Every hip joint turns about +x in both robots, so ``FL + FR`` (and ``RL + RR``)
+    measures a one-sided lean: a common positive sum swings both legs towards +y,
+    which is the "legs tilt to one side" posture.  A symmetric splay
+    (``FL = -FR``) cancels in the sum and steering twist (front pair and rear
+    pair with opposite signs) keeps the two pairs scored independently, so both
+    stay free.  The deadband leaves a few degrees of reaching asymmetry for
+    obstacle climbing unpenalised.
+    """
+    if asset_cfg is None:
+        asset_cfg = SceneEntityCfg("robot", joint_names=(".*_hip_joint",), preserve_order=True)
+    asset: Entity = env.scene[asset_cfg.name]
+    joint_names = _selected_joint_names(asset, asset_cfg)
+    name_to_index = {name: i for i, name in enumerate(joint_names)}
+    pairs = (("FL_hip_joint", "FR_hip_joint"), ("RL_hip_joint", "RR_hip_joint"))
+    if not all(name in name_to_index for pair in pairs for name in pair):
+        return torch.zeros(env.num_envs, device=env.device)
+    q = asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    costs = []
+    for left, right in pairs:
+        lean = q[:, name_to_index[left]] + q[:, name_to_index[right]]
+        costs.append(torch.square(torch.clamp(lean.abs() - deadband, min=0.0)))
+    return torch.mean(torch.stack(costs, dim=1), dim=1)
 
 
 def diagonal_leg_symmetry(

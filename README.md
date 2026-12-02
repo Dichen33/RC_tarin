@@ -1,12 +1,6 @@
-<p align="center">
-  <img src="5.Images/V3.png" width="780" alt="HighTorque-MiniDog CAD render" />
-</p>
+# RC_tarin · 2027RC 轮足四足机器人强化学习
 
-<h1 align="center">HighTorque-MiniDog</h1>
-
-<p align="center">
-  基于 HighTorque-MiniDog 的 URDF / MJCF 机器人模型，进行 MuJoCo 仿真、MJLab 强化学习环境搭建，以及四足机器人奖惩设置与步态学习的实验项目。
-</p>
+基于 MuJoCo（mjwarp）+ MJLab + RSL-RL 的 16 自由度轮足四足机器人训练工程：大规模并行 PPO、混合障碍地形课程、梅花桩专项训练、指标监控与仿真回放。
 
 <p align="center">
   <b>中文</b> | <a href="README_EN.md">English</a>
@@ -16,147 +10,138 @@
 
 ## 项目简介
 
-本仓库以 HighTorque-MiniDog 的 12 自由度点足四足机器人为基础，围绕以下目标进行整理和开发：
+2027RC 是一台 16 自由度轮足四足机器人（12 个关节位置执行器 + 4 个轮速执行器，整机 25.1 kg，mesh 碰撞）。本仓库是它的完整仿真训练工程：
 
-- 将原始 URDF / 机器人资源导入 MuJoCo，维护可仿真的 MJCF 模型。
-- 搭建 MJLab + RSL-RL 风格的强化学习训练框架。
-- 学习和调试四足机器人强化学习中的观测维度、奖励项、惩罚项、地形课程和 play 可视化流程。
-- 通过 Zh-db 提供本地训练曲线查看、历史训练记录管理和训练结果分析。
+- **训练规模**：单卡 RTX 5880 Ada 48G 上 20,480 个并行环境，约 2 万样本/秒；300 轮 PPO 共 1.47 亿步，约 2 小时跑完。
+- **地形课程**：台阶 / 方块 / 斜坡 / 空隙 / 梅花桩 / 高墙六类障碍，叠加平地与崎岖地形，按训练表现自动升降难度。
+- **梅花桩课程**：7 档桩面 0.60 → 0.20 m、轮线间隙 0 → 0.40 m（约 2.35 倍轮径），逐档解锁。
+- **策略网络**：AME（Attention + Mixture-of-Experts）actor —— 本体感知历史 MLP、31×13 高度图卷积 + 注意力、轮速策略头、路由器 + 3 个残差专家，输出 16 维动作。
+- **基线结果**（300 轮混合障碍训练）：梅花桩 L0 通过率 93.3%、L1 100%，空隙地形约 70%，全程无 NaN / OOM。
 
-当前项目重点不是直接给出一个已经完全收敛的最终策略，而是作为 HighTorque-MiniDog 在 MuJoCo / MJLab 中进行强化学习实验、奖惩调参和训练流程管理的项目基础。
+> 模型权重、训练日志与大体量网格资产不随仓库提交；2027RC 的训练 MJCF 由 `mujoco/tools/build_2027rc_mjcf.py` 从 URDF 生成。
+
+## 机器人平台
+
+| 项目 | 参数 |
+|---|---|
+| 自由度 | 16（12 关节位置 + 4 轮速） |
+| 整机质量 | 25.1 kg |
+| 关节布局 | 山猫式膝内 / 肘外，前后腿镜像 |
+| 轮半径 | 0.084 m |
+| 碰撞 | mesh 凸包碰撞（mjwarp） |
+| 控制频率 | 50 Hz（decimation 10 × 0.02 s） |
+
+任务入口共 7 个：`Robot-2027RC-{Flat,Rough,Step,Gap,PlumBlossom,HighWall,Mixed}-v0`，分别对应平地、崎岖、台阶、空隙、梅花桩、高墙与混合障碍。
+
+## 训练框架
+
+`mujoco/run/`（服务器训练树）与 `mujoco/mjlab/`（本地镜像树）保持逐字节一致，核心模块：
+
+- `rc2027_native/`：2027RC 任务注册、环境 / 奖励配置与 CSV 指标 runner。
+- `go2w_native/`：轮足平台通用训练栈 —— AME + MoE 网络、地形生成、课程调度、障碍行奖励平衡。
+- `minidog_native/`：通用运动基座、观测项与模型层。
+- `scripts/`：`train_native.py` 训练入口、`play_rc2027_plum.py` 回放 / 探针、`train_rc2027_plum.sh` 参数化启动器、`smoke_test.py` 开训预检、`native_check.py` 静态契约检查。
+
+PPO 超参：`num_steps_per_env=24`、`epochs=3`、`lr=2e-4`（KL 自适应，desired_kl=0.02）、`gamma=0.99`、`lam=0.95`、`entropy_coef=0`。
+
+观测为 57 维本体感知 × 6 帧历史 + 31×13 高度扫描；动作 16 维，残差缩放按任务在 0.0–0.40 之间取值。
+
+## 地形与梅花桩课程
+
+混合障碍训练中地形按列分类、按行升档；梅花桩列有独立的 7 行课程：
+
+| 档位 | 桩面尺寸 (m) | 轮线间隙 (m) |
+|---|---|---|
+| L0 | 0.600 | 0 |
+| L1 | 0.557 | 0.043 |
+| L2 | 0.499 | 0.101 |
+| L3 | 0.435 | 0.170 |
+| L4 | 0.357 | 0.243 |
+| L5 | 0.282 | 0.318 |
+| L6 | 0.200 | 0.400 |
+
+L6 为比赛档：桩面仅 0.200 m，轮线间隙约为轮径的 2.35 倍。每档有独立的通过判定与升级门槛（支撑轮法向过滤、出口保持时间等），障碍行上还会对前进 / 偏航 / 姿态奖励做单独配平。
+
+## 当前结果（300 轮基线，`rc2027_plum_newurdf1`）
+
+- 147.456M 步 / 2:02:45 / 20,142 steps/s，无 NaN、无 OOM。
+- 梅花桩 L0 93.3%、L1 100%、L2 0%；空隙地形约 70%；高墙 0%；平均地形等级 2.17。
+- 已知问题：偏航与横移指令跟踪偏弱（约 10%）、约 10% 回合退化为原地站立、障碍行上前 / 后髋外展不对称造成航向漂移、动作标准差衰减到 0.11（探索不足）。
+- 下一步：限制梅花桩档位、加入 hip_lean 正则并从 `model_299.pt` 续训，先压住站立退化与航向漂移，再放开 L2 与高墙。
 
 ## 目录结构
 
 ```text
-HighTorque-MiniDog/
-├─ 1.Hardware/
-│  ├─ htdw_4438_urdf/          # 原始机器人 URDF 与 mesh 资源
-│  └─ htdw_4438_mjcf/          # 从 URDF 转换整理得到的 MJCF 资源
+RC_tarin/
 ├─ mujoco/
-│  ├─ htdw_4438/               # MuJoCo 单机仿真、IK 控制、pygame 控制面板
-│  └─ mjlab/                   # MJLab 强化学习训练与 play 框架
-├─ Zh-db/                      # 本地训练曲线网页，可查看历史训练数据
-├─ scripts/                    # 根目录快捷启动脚本
-├─ 2.Software/                 # 原项目软件与 SDK 资料
-├─ 3.Document/                 # 参考文档
-├─ 4.Paper/                    # 相关论文资料
-└─ 5.Images/                   # 图片资源
+│  ├─ run/                     # 服务器训练树
+│  │  ├─ rc2027_native/        # 2027RC 任务注册与环境配置
+│  │  ├─ go2w_native/          # 轮足平台通用训练栈（AME+MoE、课程、地形）
+│  │  ├─ minidog_native/       # 通用运动基座与模型层
+│  │  └─ scripts/              # 训练 / 回放 / 预检 / 启动器
+│  ├─ mjlab/                   # 本地镜像树（与 run/ 逐字节一致）
+│  ├─ tools/                   # URDF → MJCF 构建脚本
+│  ├─ htdw_4438/               # 早期 12 自由度点足 MiniDog 仿真（保留）
+│  └─ go2w/                    # Go2W 轮足资产（早期平台）
+├─ Zh-db/                      # 本地训练曲线查看、记录与 AI 总结
+├─ 1.Hardware/ … 5.Images/     # 结构、SDK、文档、论文与图片资料
+└─ scripts/                    # 根目录快捷脚本
 ```
-
-## MuJoCo 仿真
-
-MuJoCo 相关文件位于：
-
-```text
-mujoco/htdw_4438/
-```
-
-其中包含：
-
-- `htdw_4438.xml`：机器人 MJCF 模型。
-- `ik_control.py`：基于足端轨迹和 IK 的运动控制实验。
-- `pygame_control_panel.py`：stand / trot / lay / zero 以及速度滑杆 UI。
-- `stand_check.py`：站立姿态检查脚本。
-- `terrain_*.xml` / `*.hfield`：地形实验资源。
-
-## MJLab 强化学习
-
-MJLab 强化学习框架位于：
-
-```text
-mujoco/mjlab/
-```
-
-主要内容：
-
-- `minidog_native/`：原生 MJLab 风格任务、观测、奖励、机器人配置。
-- `legged_gym/`：兼容 legged_gym 风格的 train / play 入口。
-- `rsl_rl/`：RSL-RL 训练接口。
-- `TRAINING_TASKS.md`：训练命令、play 命令、奖励惩罚说明。
-- `OBSERVATION_GAIT_ANALYSIS.md`：观测维度和步态相关分析。
-- `NATIVE_MJLAB_RSL_RL.md`：原生 MJLab + RSL-RL 训练说明。
-
-任务配置采用类似下面的划分：
-
-```text
-Robot-Flat-v0
-Robot-Rough-v0
-Robot-Crawl-v0
-```
-
-地形、奖励项和课程学习尽量放在任务级配置中，而不是写死在单个 XML 文件里，方便对比平地、崎岖地形和低姿态通行等实验。
-
-## Zh-db 训练曲线查看
-
-Zh-db 位于：
-
-```text
-Zh-db/
-```
-
-它用于本地记录和查看训练曲线，目标是提供一个简化版的 wandb 风格界面：
-
-- 查看历史训练曲线。
-- 实时接收训练指标。
-- 点击曲线查看具体坐标数值。
-- 删除旧训练记录。
-- 导出曲线数据为 CSV。
-- 可接入 DeepSeek API 对训练结果做中文总结分析。
-
-本地训练数据默认保存在 `Zh-db/db-data/`，导出的 CSV 默认保存在 `Zh-db/db-download/`。这些目录属于本地运行数据，默认不会提交到 Git。
 
 ## 快速开始
 
-进入 MJLab 目录：
+服务器（Linux + CUDA）上训练：
+
+```bash
+cd /root/run
+bash scripts/train_rc2027_plum.sh            # 默认 20480 envs × 300 轮
+DRY=1 bash scripts/train_rc2027_plum.sh      # 只打印命令，不执行
+NUM_ENVS=16384 ITER=300 NAME=my_run bash scripts/train_rc2027_plum.sh
+```
+
+仿真回放 / 姿态探针：
+
+```bash
+uv run --frozen --extra native --extra cu128 python scripts/play_rc2027_plum.py \
+  --checkpoint model/<run_name>/model_299.pt --level 6
+```
+
+重新生成 2027RC 训练 MJCF（需本地放置 URDF 源）：
+
+```bash
+python mujoco/tools/build_2027rc_mjcf.py
+```
+
+本地 Windows 环境初始化与旧任务入口：
 
 ```bat
 cd /d D:\mujoco_test\HighTorque-MiniDog\mujoco\mjlab
-```
-
-使用 uv 初始化环境：
-
-```bat
 scripts\uv_setup_native.bat
-```
-
-训练示例：
-
-```bat
 scripts\train_native.bat Robot-Rough-v0 --num_envs 2048 --max_iterations 2000 --run_name rough_v2
-```
-
-play 可视化示例：
-
-```bat
 scripts\play_native.bat Robot-Rough-v0 --run-name rough_v2 --checkpoint latest
 ```
 
-更完整的训练、play、奖励项和参数说明见：
+## 文档
 
-```text
-mujoco/mjlab/TRAINING_TASKS.md
-```
+- `mujoco/mjlab/TRAINING_TASKS.md`：训练 / play 命令、奖励项与参数说明。
+- `mujoco/mjlab/OBSERVATION_GAIT_ANALYSIS.md`：观测维度与步态分析。
+- `mujoco/mjlab/NATIVE_MJLAB_RSL_RL.md`：原生 MJLab + RSL-RL 训练说明。
+- `mujoco/run/TRAINING_MONITOR.md`：训练监控、指标语义与预警哨兵。
+- `mujoco/run/README.md`：训练树目录说明与常用命令。
 
-## 当前研究重点
+## 其他内容
 
-本项目当前主要关注：
+- `Zh-db/`：本地训练曲线网页，支持历史记录、实时指标、曲线取值、CSV 导出与 DeepSeek 中文总结。
+- `1.Hardware/`、`2.Software/`、`3.Document/`、`4.Paper/`、`5.Images/`：机器人结构、SDK、文档、论文与图片资料。
+- `mujoco/htdw_4438/`：早期 12 自由度点足 MiniDog 的 IK 仿真与控制面板，作为平台演进参考保留。
 
-- 12 自由度串联点足机器人的默认站姿和关节零位定义。
-- 四足 trot 步态学习中的相位观测、足端摆动高度、足端打滑、接触节奏和腿部镜像约束。
-- rough 地形下的奖励权重、碰撞惩罚、非法接触、课程难度和训练稳定性。
-- MuJoCo 后端与 Isaac Gym / Isaac Lab 风格环境之间的差异。
-- 训练曲线的本地可视化、导出和 AI 总结分析。
+## 仓库说明
 
-## Git 管理说明
+仓库只提交源码、模型描述、配置与文档。以下内容默认不提交：
 
-仓库只提交源码、模型描述文件、配置、文档和必要资源。
-
-以下内容默认不会提交：
-
-- Python 虚拟环境 `.venv/`
-- 训练日志 `logs/`、`runs/`、`wandb/`
-- 模型权重 `model/`、`*.pt`、`*.pth`
-- Zh-db 本地数据 `db-data/`、`db-download/`
-- 视频、缓存、临时文件和压缩备份
-
-这样可以让 GitHub 仓库保持适合项目管理和代码协作的状态。
+- Python 虚拟环境 `.venv/`、缓存 `.warp_cache/`
+- 训练日志 `logs/`、`runs/`、`wandb/`、`model/`
+- 模型权重 `*.pt`、`*.pth`、`*.onnx`、TensorBoard 事件文件
+- 2027RC 等机器人网格资产与 URDF 源文件（体量大，本地保留）
+- Zh-db 运行数据 `db-data/`、导出 `db-download/`
+- 视频、压缩包与临时文件

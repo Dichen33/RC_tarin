@@ -10,8 +10,10 @@ from mjlab.utils.spec_config import CollisionCfg
 
 
 MJLAB_ROOT = Path(__file__).resolve().parents[1]
-MUJOCO_ROOT = MJLAB_ROOT.parent
-ROBOT_XML = MUJOCO_ROOT / "htdw_4438" / "htdw_4438.xml"
+# The migration package carries its MiniDog XML under ``run/robot``.  Keep
+# this path relative to the package root so it remains valid after copying the
+# directory to a Linux server.
+ROBOT_XML = MJLAB_ROOT / "robot" / "htdw_4438.xml"
 
 LEG_JOINT_PATTERNS = (
     ".*_hip_joint",

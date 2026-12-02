@@ -269,6 +269,7 @@ def main() -> int:
     try:
         importlib.import_module("minidog_native")
         importlib.import_module("go2w_native")
+        importlib.import_module("rc2027_native")
     except Exception as exc:
         print("minidog_native=failed")
         print(f"error={type(exc).__name__}: {exc}")
@@ -276,6 +277,7 @@ def main() -> int:
 
     print("minidog_native=ok")
     print("go2w_native=ok")
+    print("rc2027_native=ok")
     _check_go2w_actor()
     _check_go2w_16dof_tasks()
     _check_curriculum_sampling_caps()

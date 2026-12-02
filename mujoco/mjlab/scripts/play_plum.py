@@ -145,6 +145,127 @@ def record(wrapped_env, policy, args):
     print(f"[play_plum] wrote {out}  ({len(frames)} frames @ {args.fps} fps)")
 
 
+def _with_radar_ablation(policy, mode: str):
+    """Blind the actor's radar channel without touching the environment.
+
+    This is the P0 radar measurement: if the success rate and the gait metrics are
+    unchanged with ``actor_radar`` zeroed, the policy is not using the height map
+    and a radar-auxiliary loss (the old "blind dog" hypothesis) cannot be the
+    bottleneck.  ``noise`` keeps the same tensor statistics but removes the
+    information, which separates "ignores radar" from "needs the exact scaling".
+    """
+    if mode == "none":
+        return policy
+
+    def ablated(obs):
+        if "actor_radar" in obs:
+            if mode == "zero":
+                obs["actor_radar"] = torch.zeros_like(obs["actor_radar"])
+            else:
+                obs["actor_radar"] = torch.randn_like(obs["actor_radar"])
+        return policy(obs)
+
+    return ablated
+
+
+def _snapshot(env) -> dict:
+    """Copy the per-episode plum state exported by ``plum_foothold``."""
+    asset = env.scene["robot"]
+    snapshot = {
+        "x": asset.data.root_link_pos_w[:, 0] - env.scene.env_origins[:, 0],
+        # Exit-state diagnostics: the strict criterion rejects a crossing either
+        # because the body is still low/tilted or because it rolled off the far
+        # edge of the exit platform before the hold elapsed.
+        "height": asset.data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2],
+        "vx": asset.data.root_link_lin_vel_b[:, 0],
+    }
+    for key, attr in (
+        ("success", "_obstacle_course_success"),
+        ("min_height", "_plum_min_height"),
+        ("max_tilt", "_plum_max_tilt"),
+        ("posture_seen", "_plum_posture_seen"),
+        ("posture_ok", "_plum_posture_ok"),
+        ("contact_frac", "_plum_contact_frac"),
+        ("support_lt2", "_plum_support_lt2_frac"),
+        ("foot_air_max", "_plum_foot_air_max"),
+        ("steps", "_plum_step_count"),
+        ("blocks", "_plum_blocks_completed"),
+        ("exit_steps", "_plum_exit_steps"),
+    ):
+        value = getattr(env, attr, None)
+        snapshot[key] = value.detach().clone() if isinstance(value, torch.Tensor) else None
+    snapshot["exit_hold"] = float(getattr(env, "_plum_exit_hold_steps", float("nan")))
+    return snapshot
+
+
+def evaluate(wrapped_env, policy, args, level):
+    """Run whole episodes at a pinned row and report the P0 metrics.
+
+    The state is read from the *previous* step because mjlab auto-resets a done
+    environment inside ``step()``; the last pre-reset frame still holds the
+    episode's running extrema and latched success.
+    """
+    env = wrapped_env.unwrapped
+    obs, _ = wrapped_env.reset()
+    previous = _snapshot(env)
+    rows = []
+    budget = max(args.steps, args.eval_episodes * int(wrapped_env.max_episode_length) + 50)
+    with torch.no_grad():
+        for _step in range(budget):
+            obs, _, dones, _ = wrapped_env.step(policy(obs))
+            dones = torch.as_tensor(dones).bool()
+            if not bool(dones.any()):
+                previous = _snapshot(env)
+                continue
+            for index in dones.nonzero(as_tuple=False).flatten().tolist():
+                seen = previous["posture_seen"]
+                row = {"level": level, "episode": len(rows) + 1}
+                for key in ("x", "success", "blocks", "contact_frac", "support_lt2", "foot_air_max",
+                            "height", "vx", "exit_steps", "steps"):
+                    value = previous[key]
+                    row[key] = float(value[index]) if value is not None else float("nan")
+                row["exit_hold"] = previous["exit_hold"]
+                for key in ("min_height", "max_tilt", "posture_ok"):
+                    value = previous[key]
+                    entered = seen is not None and bool(seen[index])
+                    row[key] = float(value[index]) if (value is not None and entered) else float("nan")
+                rows.append(row)
+                print(
+                    "[eval] "
+                    + "  ".join(
+                        f"{key}={row[key]:.3f}" if isinstance(row[key], float) else f"{key}={row[key]}"
+                        for key in ("level", "episode", "success", "x", "blocks", "min_height",
+                                    "max_tilt", "posture_ok", "contact_frac", "support_lt2",
+                                    "foot_air_max", "height", "vx")
+                    )
+                    + f"  steps={row['steps']:.0f}  exit_steps={row['exit_steps']:.0f}/{row['exit_hold']:.0f}"
+                )
+            previous = _snapshot(env)
+            if len(rows) >= args.eval_episodes:
+                break
+
+    if not rows:
+        print("[eval] no episode finished inside the step budget")
+        return
+    import math
+
+    def _mean(key):
+        values = [row[key] for row in rows if not math.isnan(row[key])]
+        return sum(values) / len(values) if values else float("nan")
+
+    print(
+        f"[eval] level={level} episodes={len(rows)} "
+        f"success={_mean('success'):.3f} reached={sum(row['x'] > 2.7 for row in rows) / len(rows):.3f} "
+        f"min_height_mean={_mean('min_height'):.3f} min_height_min={min((row['min_height'] for row in rows if not math.isnan(row['min_height'])), default=float('nan')):.3f} "
+        f"height_mean={_mean('height'):.3f} posture_pass={_mean('posture_ok'):.3f} "
+        f"contact_frac={_mean('contact_frac'):.3f} "
+        f"support_lt2={_mean('support_lt2'):.3f} foot_air_max={_mean('foot_air_max'):.3f}s "
+        f"steps={_mean('steps'):.1f} "
+        f"blocks={_mean('blocks'):.2f} "
+        f"exit_steps_max={max(row['exit_steps'] for row in rows):.0f}/{rows[0]['exit_hold']:.0f}"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", required=True, help="model_XXXX.pt to load")
@@ -162,6 +283,18 @@ def main() -> int:
     parser.add_argument("--cam-elevation", type=float, default=-18.0, help="camera elevation (deg)")
     parser.add_argument("--cam-azimuth", type=float, default=90.0, help="camera azimuth (deg); 90 = side view")
     parser.add_argument("--stop-on-done", action="store_true", help="stop after the first episode ends")
+    parser.add_argument(
+        "--radar-ablation",
+        choices=("none", "zero", "noise"),
+        default="none",
+        help="blind the actor's radar channel (P0: does the policy use the height map?)",
+    )
+    parser.add_argument(
+        "--eval-episodes",
+        type=int,
+        default=0,
+        help="run whole episodes and print the P0 success/posture/gait metrics instead of rendering",
+    )
     args = parser.parse_args()
 
     from mjlab.utils.torch import configure_torch_backends
@@ -171,6 +304,14 @@ def main() -> int:
 
     env, _level = build_env(args, device)
     wrapped, policy = build_policy(env, args, device)
+    policy = _with_radar_ablation(policy, args.radar_ablation)
+    if args.radar_ablation != "none":
+        print(f"[play_plum] radar ablation: {args.radar_ablation}")
+
+    if args.eval_episodes > 0:
+        evaluate(wrapped, policy, args, _level)
+        env.close()
+        return 0
 
     if args.video:
         record(wrapped, policy, args)

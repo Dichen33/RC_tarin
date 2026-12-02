@@ -23,6 +23,7 @@ from ..mdp.rewards import (
     gap_landing_stability,
     gap_takeoff_progress,
     high_wall_clearance_progress,
+    hip_lean_l2,
     obstacle_feet_air_time,
     obstacle_foot_clearance,
     obstacle_scaled_flat_orientation,
@@ -39,6 +40,7 @@ from ..mdp.rewards import (
     plum_next_foothold,
     plum_overhang_penalty,
     plum_support_pair,
+    plum_wheel_on_ground_penalty,
     plum_wheel_on_stone,
     wheel_lock_on_obstacle,
     wheel_mode_leg_activity_l2,
@@ -49,26 +51,18 @@ from ..mdp.observations import terrain_context
 from ..mdp.curriculums import terrain_levels_plum_obstacle_release
 from ..mdp.terminations import fell_off_course
 from mjlab.managers.termination_manager import TerminationTermCfg
-from ..robot_cfg import (
-    GO2W_FOOT_BODY_NAMES,
-    GO2W_JOINT_NAMES,
-    GO2W_LEG_BODY_NAMES,
-    GO2W_LEG_JOINT_NAMES,
-    GO2W_WHEEL_GEOM_NAMES,
-    GO2W_WHEEL_JOINT_NAMES,
-    LEG_ACTION_SCALE,
-    STAND_HEIGHT,
-    WHEEL_ACTION_SCALE,
-    WHEEL_RADIUS,
-    get_robot_cfg,
-)
+from ..robot_cfg import GO2W_ROBOT, RobotContract
 
-def _foot_sensor() -> ContactSensorCfg:
+def _foot_sensor(robot: RobotContract = GO2W_ROBOT) -> ContactSensorCfg:
     return ContactSensorCfg(
         name="feet_ground_contact",
-        primary=ContactMatch(mode="body", pattern=GO2W_FOOT_BODY_NAMES, entity="robot"),
+        primary=ContactMatch(mode="body", pattern=robot.foot_body_names, entity="robot"),
         secondary=ContactMatch(mode="body", pattern="terrain"),
-        fields=("found", "force"),
+        # ``normal`` (global frame, primary -> secondary) is what separates a wheel
+        # resting on a stone top from a wheel jammed against a stone side; see
+        # ``_top_face_support`` in ``go2w_native.mdp.rewards``.  ``found``/``force``
+        # keep their old meaning, so nothing that reads only those changes.
+        fields=("found", "force", "normal"),
         reduce="none",
         num_slots=1,
         history_length=3,
@@ -88,17 +82,18 @@ def _body_sensor(name: str, body_names: tuple[str, ...], history_length: int = 4
     )
 
 
-def _sensors() -> tuple[ContactSensorCfg, ...]:
+def _sensors(robot: RobotContract = GO2W_ROBOT) -> tuple[ContactSensorCfg, ...]:
+    base = (robot.base_body_name,)
     return (
-        _foot_sensor(),
-        _body_sensor("base_ground_contact", ("base",)),
-        _body_sensor("self_collision", ("base",)),
-        _body_sensor("thigh_ground_touch", ("FR_thigh", "FL_thigh", "RR_thigh", "RL_thigh")),
-        _body_sensor("shank_ground_touch", ("FR_calf", "FL_calf", "RR_calf", "RL_calf")),
-        _body_sensor("trunk_ground_touch", ("base",)),
+        _foot_sensor(robot),
+        _body_sensor("base_ground_contact", base),
+        _body_sensor("self_collision", base),
+        _body_sensor("thigh_ground_touch", robot.thigh_body_names),
+        _body_sensor("shank_ground_touch", robot.calf_body_names),
+        _body_sensor("trunk_ground_touch", base),
         RayCastSensorCfg(
             name="height_scanner",
-            frame=ObjRef(type="body", name="base", entity="robot"),
+            frame=ObjRef(type="body", name=robot.base_body_name, entity="robot"),
             pattern=GridPatternCfg(resolution=0.08, size=(2.4, 1.0)),
             ray_alignment="yaw",
             max_distance=3.0,
@@ -109,15 +104,15 @@ def _sensors() -> tuple[ContactSensorCfg, ...]:
     )
 
 
-def _actions() -> dict:
+def _actions(robot: RobotContract = GO2W_ROBOT) -> dict:
     actions = {}
-    for joint_name in GO2W_LEG_JOINT_NAMES:
+    for joint_name in robot.leg_joint_names:
         actions[f"position_{joint_name}"] = JointPositionActionCfg(
-            entity_name="robot", actuator_names=(joint_name,), scale=LEG_ACTION_SCALE, use_default_offset=True
+            entity_name="robot", actuator_names=(joint_name,), scale=robot.leg_action_scale, use_default_offset=True
         )
-    for joint_name in GO2W_WHEEL_JOINT_NAMES:
+    for joint_name in robot.wheel_joint_names:
         actions[f"velocity_{joint_name}"] = JointVelocityActionCfg(
-            entity_name="robot", actuator_names=(joint_name,), scale=WHEEL_ACTION_SCALE, use_default_offset=True
+            entity_name="robot", actuator_names=(joint_name,), scale=robot.wheel_action_scale, use_default_offset=True
         )
     return actions
 
@@ -156,7 +151,7 @@ FOCUS_REWARD_TARGETS = {
 }
 
 
-def _apply_obstacle_reward_balance(cfg) -> None:
+def _apply_obstacle_reward_balance(cfg, robot: RobotContract = GO2W_ROBOT) -> None:
     """Damp flat-ground locomotion on obstacle rows and add foothold shaping.
 
     Measured on a 2000-iteration plum run: ``track_lin_vel`` alone was ~41% of the
@@ -166,8 +161,8 @@ def _apply_obstacle_reward_balance(cfg) -> None:
     obstacle rows, mute wheel spin there, and add the foothold terms the
     reference projects use.
     """
-    foot_asset = SceneEntityCfg("robot", body_names=GO2W_FOOT_BODY_NAMES, preserve_order=True)
-    wheel_asset = SceneEntityCfg("robot", joint_names=GO2W_WHEEL_JOINT_NAMES, preserve_order=True)
+    foot_asset = SceneEntityCfg("robot", body_names=robot.foot_body_names, preserve_order=True)
+    wheel_asset = SceneEntityCfg("robot", joint_names=robot.wheel_joint_names, preserve_order=True)
     cfg.rewards["track_lin_vel"] = RewardTermCfg(
         func=obstacle_scaled_track_lin_vel,
         weight=cfg.rewards["track_lin_vel"].weight,
@@ -249,13 +244,27 @@ def _apply_obstacle_reward_balance(cfg) -> None:
         params={"asset_cfg": foot_asset, "min_separation": 0.15},
     )
     # AME_Locomotion's foot_clearance_reward: lift a swinging wheel above the
-    # cube faces instead of dragging it into the next cube.  Kept at 0.20: lifting
-    # still pays by itself, but at 0.45 the term rewarded holding a wheel in the
-    # air (air time rose to ~2 s) instead of placing it.
+    # cube faces instead of dragging it into the next cube.
+    #
+    # 2026-10-27, after the reference video (robot lifts each wheel onto the stone
+    # tops with a visible swing; ours rolled/dragged at a 0.291 m crouch):
+    # 0.20 -> 0.50, target 0.10 -> 0.14, absolute flail ceiling 0.30 -> 0.36.
+    # The earlier 0.45 attempt paid for parking a leg *before* the per-wheel
+    # motion gate existed; the gate plus the flail ceiling are what make the
+    # higher weight safe now.  ``target_height`` is the axle height above the
+    # stone top, and a wheel resting on a stone has its axle at
+    # WHEEL_RADIUS = 0.086 m, so 0.14 m asks for ~5.4 cm of real clearance (the
+    # reference lift is 5-10 cm).  The reward compares ``max_height`` against
+    # ``foot_z - target_height``, so the relative value below puts the absolute
+    # ceiling at 0.36 m axle height (27 cm above a stone top: a flail, not a step).
     cfg.rewards["obstacle_foot_clearance"] = RewardTermCfg(
         func=obstacle_foot_clearance,
-        weight=0.20,
-        params={"asset_cfg": foot_asset, "target_height": 0.10},
+        weight=0.50,
+        params={
+            "asset_cfg": foot_asset,
+            "target_height": 0.14,
+            "max_height": 0.36 - 0.14,
+        },
     )
     # "Walk the stones accurately" is repeated placement, but a per-step payment
     # for *being* on a stone is farmable: standing still on the entry platform
@@ -313,6 +322,14 @@ def _apply_obstacle_reward_balance(cfg) -> None:
         weight=-0.20,
         params={},
     )
+    # Ceiling pressure paired with the relaxed fall termination: the episode only
+    # fails at >= half the wheels on the floor, but every individual floor contact
+    # is penalized here so the optimum stays zero floor contact, not "just survive".
+    cfg.rewards["plum_wheel_on_ground"] = RewardTermCfg(
+        func=plum_wheel_on_ground_penalty,
+        weight=-0.50,
+        params={"asset_cfg": foot_asset, "wheel_radius": robot.wheel_radius},
+    )
     # Stepping, not hopping: fewer than two wheels in contact means a flight
     # phase, which cannot be aimed at a 0.20 m cube.
     cfg.rewards["plum_airborne"] = RewardTermCfg(
@@ -346,10 +363,15 @@ def _apply_obstacle_reward_balance(cfg) -> None:
     # penalty: on a four-wheel stance both diagonals are complete, so the plan is
     # satisfied and a parked robot neither earns nor pays anything for it.
     # Disabled for the same reason as ``plum_support_pair``.
+    # The wheel geometry defaults to the go2w reference inside the reward; only a
+    # robot with different axle offsets needs to override it.
+    gait_plan_params = {"sensor_name": "feet_ground_contact"}
+    if robot.wheel_offsets != GO2W_ROBOT.wheel_offsets:
+        gait_plan_params["wheel_offsets"] = robot.wheel_offsets
     cfg.rewards["plum_gait_plan"] = RewardTermCfg(
         func=plum_gait_plan,
         weight=0.0,
-        params={"sensor_name": "feet_ground_contact"},
+        params=gait_plan_params,
     )
     # Reference footstep sequence (arXiv 2403.03639 does this with an MCTS search;
     # our course is fixed, so the sequence is analytic).  Dense guidance for the
@@ -386,20 +408,21 @@ def _apply_focus_rewards(cfg) -> None:
             cfg.rewards[name].weight = max(cfg.rewards[name].weight, target)
 
 
-def _adapt(cfg, obstacle_mode: bool = False):
-    joint_asset = SceneEntityCfg("robot", joint_names=GO2W_JOINT_NAMES, preserve_order=True)
-    leg_asset = SceneEntityCfg("robot", joint_names=GO2W_LEG_JOINT_NAMES, preserve_order=True)
-    wheel_asset = SceneEntityCfg("robot", joint_names=GO2W_WHEEL_JOINT_NAMES, preserve_order=True)
-    # MJLab's actuator DR terms index the configured actuator *groups* (the
-    # robot has one position group for legs and one velocity group for wheels),
-    # rather than individual MuJoCo actuator names.
-    leg_actuator = SceneEntityCfg("robot", actuator_ids=[0])
-    wheel_geom_asset = SceneEntityCfg("robot", geom_names=GO2W_WHEEL_GEOM_NAMES, preserve_order=True)
-    foot_asset = SceneEntityCfg("robot", body_names=GO2W_FOOT_BODY_NAMES, preserve_order=True)
-    cfg.scene.entities = {"robot": get_robot_cfg()}
-    cfg.scene.sensors = _sensors()
-    cfg.actions = _actions()
-    cfg.viewer = ViewerConfig(body_name="base", distance=1.8, elevation=-18.0, azimuth=45.0)
+def _adapt(cfg, obstacle_mode: bool = False, robot: RobotContract = GO2W_ROBOT):
+    joint_asset = SceneEntityCfg("robot", joint_names=robot.joint_names, preserve_order=True)
+    leg_asset = SceneEntityCfg("robot", joint_names=robot.leg_joint_names, preserve_order=True)
+    wheel_asset = SceneEntityCfg("robot", joint_names=robot.wheel_joint_names, preserve_order=True)
+    # MJLab's actuator DR terms index the configured actuator *groups* rather
+    # than individual MuJoCo actuator names.  The contract lists the leg
+    # position groups (one for Go2W; hip/thigh and calf for 2027RC because the
+    # URDF effort limits differ); the wheels are one velocity group.
+    leg_actuator = SceneEntityCfg("robot", actuator_ids=list(robot.leg_actuator_ids))
+    wheel_geom_asset = SceneEntityCfg("robot", geom_names=robot.wheel_geom_names, preserve_order=True)
+    foot_asset = SceneEntityCfg("robot", body_names=robot.foot_body_names, preserve_order=True)
+    cfg.scene.entities = {"robot": robot.robot_cfg_fn()}
+    cfg.scene.sensors = _sensors(robot)
+    cfg.actions = _actions(robot)
+    cfg.viewer = ViewerConfig(body_name=robot.base_body_name, distance=1.8, elevation=-18.0, azimuth=45.0)
     # Wheel traction and actuator response are dominant Go2W sim2sim
     # mismatch sources.  Model-field events run on reset so each episode sees
     # a new plausible hardware instance instead of one fixed instance per env.
@@ -507,7 +530,7 @@ def _adapt(cfg, obstacle_mode: bool = False):
         func=envs_dr.pseudo_inertia,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", body_names=("base",)),
+            "asset_cfg": SceneEntityCfg("robot", body_names=(robot.base_body_name,)),
             # pseudo_inertia interprets alpha exponentially; +/-0.05 is
             # approximately a +/-10% mass/inertia scale, not (0.95, 1.05).
             "alpha_range": (-0.05, 0.05),
@@ -539,23 +562,32 @@ def _adapt(cfg, obstacle_mode: bool = False):
     for group in cfg.observations.values():
         group.terms.pop("gait_phase", None)
     cfg.events["reset_joints"].params["asset_cfg"] = joint_asset
-    cfg.events["base_com"].params["asset_cfg"] = SceneEntityCfg("robot", body_names=("base",))
+    cfg.events["base_com"].params["asset_cfg"] = SceneEntityCfg("robot", body_names=(robot.base_body_name,))
     if "upright" in cfg.rewards:
-        cfg.rewards["upright"].params["asset_cfg"] = SceneEntityCfg("robot", body_names=("base",))
-    cfg.rewards["base_height"].params["target_height"] = STAND_HEIGHT
+        cfg.rewards["upright"].params["asset_cfg"] = SceneEntityCfg("robot", body_names=(robot.base_body_name,))
+    cfg.rewards["base_height"].params["target_height"] = robot.stand_height
     # Measure the base height above the surface the wheels are actually
     # resting on.  With the spawn plane as reference, every stair, wall and
     # stepping-stone climb is scored as "too tall" for its whole duration.
     cfg.rewards["base_height"].params.update(
         support_sensor="feet_ground_contact",
         foot_asset_cfg=foot_asset,
-        wheel_radius=WHEEL_RADIUS,
+        wheel_radius=robot.wheel_radius,
     )
-    cfg.rewards["stand_still"].params["target_height"] = STAND_HEIGHT
+    cfg.rewards["stand_still"].params["target_height"] = robot.stand_height
 
     for name in ("pose", "stand_pose", "leg_mirror", "diagonal_leg_symmetry"):
         if name in cfg.rewards:
             cfg.rewards[name].params["asset_cfg"] = leg_asset
+    # Forward-walking posture: both hip pairs turn about +x, so a same-sign sum
+    # is a one-sided lean (the "legs tilt to one side" seen in play) while a
+    # symmetric splay cancels and steering twist keeps the pairs independent.
+    # The deadband leaves obstacle-reaching asymmetry unpenalised.
+    cfg.rewards["hip_lean"] = RewardTermCfg(
+        func=hip_lean_l2,
+        weight=-1.0,
+        params={"deadband": 0.05, "asset_cfg": leg_asset},
+    )
     for name in ("stand_foot_geometry", "diagonal_foot_symmetry", "stance_width", "foot_clearance", "foot_swing_height", "foot_slip"):
         if name in cfg.rewards:
             cfg.rewards[name].params["asset_cfg"] = foot_asset
@@ -571,8 +603,8 @@ def _adapt(cfg, obstacle_mode: bool = False):
         weight=0.75,
         params={
             "command_name": "twist",
-            "asset_cfg": SceneEntityCfg("robot", joint_names=GO2W_WHEEL_JOINT_NAMES, preserve_order=True),
-            "wheel_radius": WHEEL_RADIUS,
+            "asset_cfg": SceneEntityCfg("robot", joint_names=robot.wheel_joint_names, preserve_order=True),
+            "wheel_radius": robot.wheel_radius,
             "obstacle_scale": 0.25 if obstacle_mode else 1.0,
         },
     )
@@ -607,17 +639,29 @@ def _adapt(cfg, obstacle_mode: bool = False):
             "wall_centers_x": (1.40, 2.95, 4.50),
             # The foot body origin is the wheel axle, so an axle has to sit one
             # wheel radius above the wall top to have actually cleared it.
-            "wheel_radius": WHEEL_RADIUS,
+            "wheel_radius": robot.wheel_radius,
         },
     )
     if "plum_foothold" in cfg.rewards:
         # Same axle/contact conversion for the stepping stones: without it the
         # block-top comparison is off by one wheel radius and no stone is ever
         # registered, which kept the plum-blossom success rate at zero.
-        cfg.rewards["plum_foothold"].params["wheel_radius"] = WHEEL_RADIUS
-        # The six stones are two staggered rows of three.  A crossing follows
-        # one complete row; demanding all six forced a serpentine path.
-        cfg.rewards["plum_foothold"].params["require_all_stones"] = False
+        cfg.rewards["plum_foothold"].params["wheel_radius"] = robot.wheel_radius
+        # Competition rule: every stepping-stone top must be contacted by a wheel
+        # at least once, so a successful crossing visits all six stones (both
+        # staggered rows), not just one complete row.  This is the ceiling the
+        # policy must pursue; the relaxed fall termination is only the floor.
+        cfg.rewards["plum_foothold"].params["require_all_stones"] = True
+        # The base course reward lists the feet in FL,FR,RL,RR order.  Translate
+        # that to this robot's wheel bodies by corner prefix, preserving the
+        # order (for go2w the names are unchanged, so the cfg is identical).
+        foothold_cfg = cfg.rewards["plum_foothold"].params["asset_cfg"]
+        by_corner = {name.split("_")[0]: name for name in robot.foot_body_names}
+        cfg.rewards["plum_foothold"].params["asset_cfg"] = SceneEntityCfg(
+            "robot",
+            body_names=tuple(by_corner[name.split("_")[0]] for name in foothold_cfg.body_names),
+            preserve_order=True,
+        )
     if obstacle_mode:
         cfg.rewards["gap_takeoff_progress"].weight = 0.20
         cfg.rewards["gap_landing_stability"].weight = 0.20
@@ -647,7 +691,7 @@ def _adapt(cfg, obstacle_mode: bool = False):
         func=fell_off_course,
         params={
             "asset_cfg": SceneEntityCfg(
-                "robot", body_names=GO2W_FOOT_BODY_NAMES, preserve_order=True
+                "robot", body_names=robot.foot_body_names, preserve_order=True
             ),
             "terrain_name": "rough_plum_blossom",
             # Every course row now has geometry the policy can be scored on: row 0
@@ -676,20 +720,24 @@ def _adapt(cfg, obstacle_mode: bool = False):
             "recovery_steps": 60,
         },
     )
+    # ``fell_off_course`` defaults to the go2w wheel radius; a robot with a
+    # different wheel needs its own axle-to-floor conversion.
+    if robot.wheel_radius != GO2W_ROBOT.wheel_radius:
+        cfg.terminations["fell_off_course"].params["wheel_radius"] = robot.wheel_radius
     return cfg
 
 
-def go2w_flat_env_cfg(play: bool = False):
-    return _adapt(flat_env_cfg(play=play))
+def go2w_flat_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
+    return _adapt(flat_env_cfg(play=play), robot=robot)
 
 
-def go2w_rough_env_cfg(play: bool = False):
-    return _adapt(rough_env_cfg(play=play))
+def go2w_rough_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
+    return _adapt(rough_env_cfg(play=play), robot=robot)
 
 
-def go2w_step_env_cfg(play: bool = False):
+def go2w_step_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
     """Low-obstacle release stage between wheel pretraining and hard courses."""
-    cfg = _adapt(rough_env_cfg(play=play), obstacle_mode=True)
+    cfg = _adapt(rough_env_cfg(play=play), obstacle_mode=True, robot=robot)
     cfg.rewards["wheel_velocity_tracking"].weight = 0.65
     cfg.rewards["track_lin_vel"].weight = 3.1
     if "pose" in cfg.rewards:
@@ -701,8 +749,8 @@ def go2w_step_env_cfg(play: bool = False):
     return cfg
 
 
-def go2w_plum_blossom_env_cfg(play: bool = False):
-    cfg = _adapt(plum_blossom_env_cfg(play=play), obstacle_mode=True)
+def go2w_plum_blossom_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
+    cfg = _adapt(plum_blossom_env_cfg(play=play), obstacle_mode=True, robot=robot)
     if not play:
         # Use the Go2W LP-ACRL implementation for the unified task.  The
         # focused gap/wall tasks intentionally keep their interpretable
@@ -724,13 +772,24 @@ def go2w_plum_blossom_env_cfg(play: bool = False):
     cfg.rewards["track_lin_vel"].weight = 2.8
     if "feet_air_time" in cfg.rewards:
         cfg.rewards["feet_air_time"].func = obstacle_feet_air_time
-        # Rewards lifting a wheel, not flying: the air-time window is capped at
-        # 0.20 s (a deliberate step) and the weight is kept below the placement
+        # Pay per completed lift-and-place cycle.  mjlab's ``feet_air_time`` is a
+        # dense window count: a wheel is paid once per flight while its current
+        # air time is inside (0.08, threshold_max); it stops paying when the
+        # flight leaves the window, so a parked wheel cannot farm it.  The old
+        # 0.15 s cap paid only the first half of the reference's slow swing
+        # (2026-10-27 reference video); 0.35 s covers a deliberate placement
+        # while still refusing to pay a jump.  Weight stays below the placement
         # terms so hopping can never out-earn stepping.
         cfg.rewards["feet_air_time"].weight = 0.5
         cfg.rewards["feet_air_time"].params["obstacle_difficulty_threshold"] = 0.0
-        cfg.rewards["feet_air_time"].params["threshold_max"] = 0.15
-    _apply_obstacle_reward_balance(cfg)
+        cfg.rewards["feet_air_time"].params["threshold_max"] = 0.35
+    # Reference stance: tall body with the legs extended.  The strict judge only
+    # gates the sparse completion event, so no dense term pulled the body up and
+    # the recorded L6 policy crossed at 0.291 m (nominal standing height 0.408 m,
+    # platform top frame).  Double the only dense height term; the target itself
+    # stays STAND_HEIGHT (0.45 m above the support plane).
+    cfg.rewards["base_height"].weight = -0.70
+    _apply_obstacle_reward_balance(cfg, robot)
     _apply_focus_rewards(cfg)
     # A zero command makes an environment a pure stand-still episode, and
     # ``stand_still`` charges an unbounded ``joint_deviation_l2`` there: measured
@@ -762,6 +821,7 @@ def _single_obstacle_env_cfg(
     success_distance: float,
     history_terrain_names: tuple[str, ...] = (),
     revisit_proportion: float = 0.10,
+    robot: RobotContract = GO2W_ROBOT,
 ):
     """Create a focused obstacle task from the shared medium-to-hard course.
 
@@ -773,7 +833,7 @@ def _single_obstacle_env_cfg(
     if terrain_name not in {"flat_gap", "flat_high_wall"}:
         raise ValueError(f"Unsupported focused Go2W terrain: {terrain_name}")
 
-    cfg = _adapt(plum_blossom_env_cfg(play=play), obstacle_mode=True)
+    cfg = _adapt(plum_blossom_env_cfg(play=play), obstacle_mode=True, robot=robot)
     generator = deepcopy(cfg.scene.terrain.terrain_generator)
     if terrain_name not in generator.sub_terrains:
         # The family was switched off through MINIDOG_OBSTACLES; a focused task
@@ -830,17 +890,18 @@ def _single_obstacle_env_cfg(
     return cfg
 
 
-def go2w_gap_env_cfg(play: bool = False):
+def go2w_gap_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
     return _single_obstacle_env_cfg(
         play,
         "flat_gap",
         success_distance=3.35,
         history_terrain_names=("flat", "random_rough", "pyramid_stairs"),
         revisit_proportion=0.10,
+        robot=robot,
     )
 
 
-def go2w_high_wall_env_cfg(play: bool = False):
+def go2w_high_wall_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
     # The third wall is at x=6.0 in terrain-local coordinates and the spawn
     # origin is x=1.5; 4.8 m relative displacement clears the final wall
     # while remaining inside the generated 8 m terrain patch.
@@ -850,11 +911,12 @@ def go2w_high_wall_env_cfg(play: bool = False):
         success_distance=4.80,
         history_terrain_names=("pyramid_stairs", "flat_gap"),
         revisit_proportion=0.10,
+        robot=robot,
     )
 
 
-def go2w_mixed_env_cfg(play: bool = False):
+def go2w_mixed_env_cfg(play: bool = False, robot: RobotContract = GO2W_ROBOT):
     """Full adaptive course used only after focused obstacle tasks stabilize."""
-    return go2w_plum_blossom_env_cfg(play=play)
+    return go2w_plum_blossom_env_cfg(play=play, robot=robot)
 
 

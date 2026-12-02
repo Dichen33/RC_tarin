@@ -129,6 +129,22 @@ fell_off_course 恒 0  且  eplen 长期贴 1500   →  终止没生效（或机
 P0 起硬终止从第 1 步开始：`fell` 应非零，`eplen` 回落到 600–1000。
 如果 `fell` 恒 0，先查 `course_start_difficulty` 和 `terrain_levels`，不要再加软窗口。
 
+### 2.4 "迈步 vs 滚动/贴地爬"识别（2026-10-27 P1 步态跑）
+
+参考视频（~25 s）要的是**高机身、逐轮抬起落到桩面**；旧策略 L6 是压低身体滚/楔。
+
+| 读数 | 迈步（参考视频） | 滚动/贴地爬（旧 `model_3496`） |
+|---|---|---|
+| `plum_step_count_mean`（桩段"腾空 ≥0.10 s 后落地"次数） | ≥20 / 回合 | **9**（L6）/ 2（L0 连续板） |
+| `plum_foot_air_max_mean` | <0.6 s | 0.58–1.17 s（L0 也 >0.8） |
+| `plum_min_height_mean` | ≥0.33 m | 0.282–0.331 m |
+| `plum_support_lt2_frac` | ≤0.08 | 0.124（L6） |
+| `plum_contact_frac` | ≈1 | 0.977（楔住时仍接近 1，不能单看它） |
+
+`Metrics/air_time_mean` 是"当前在空中的轮子的条件均值"，**不能**用来判断迈步；
+看 `plum_step_count_mean` 和 `plum_foot_air_max_mean`。`plum_step_count_mean` 只统计
+x∈(0.42, 2.30) 的桩段，不统计平台上的抬轮，也不参与奖励。
+
 ---
 
 ## 3. 判据速查（阈值）

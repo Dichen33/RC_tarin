@@ -49,7 +49,14 @@ PLUM_UPGRADE_BLOCKS = 2.5
 #   row 5 gate (met by plum_L5):     s_l5 = 0.915 (iterations 1299-1498),
 #                                    progress_l5 1.230, blocks_l5 5.92/6
 #   -> ceiling 5 -> 6, the competition course.
-PLUM_MAX_LEVEL = 6
+#
+# ``GO2W_PLUM_MAX_LEVEL`` pins the ceiling for one staged run (default 6 keeps
+# the historical behaviour).  Set it to the row currently being solved, e.g.
+# ``GO2W_PLUM_MAX_LEVEL=2`` freezes the cap while row 2 is trained; once that
+# row passes its gate, restart with 3, then 4, 5, 6.  This is what stops a
+# resume whose global success EMA (0.86, dominated by rows 0-1) satisfies the
+# upgrade threshold from promoting to row 6 on the first 256-episode window.
+PLUM_MAX_LEVEL = int(os.environ.get("GO2W_PLUM_MAX_LEVEL", "6"))
 OBSTACLE_TERRAIN_NAMES = (
     "pyramid_stairs",
     "pyramid_stairs_inv",
@@ -600,6 +607,44 @@ def terrain_levels_plum_obstacle_release(
                 if block_plum is not None:
                     plum_diag[f"plum_blocks_l{level}"] = float(block_plum[level_mask].mean())
             plum_diag["plum_gap_seen_frac"] = float((levels_plum >= 3).float().mean())
+            # P0 posture / gait metrics, exported by ``plum_foothold``.  The
+            # family success rate alone cannot tell a rolling crossing from a
+            # belly crawl: the recorded L6 policy passed the old gate at a
+            # 0.291 m root height (nominal 0.408) with the legs splayed.
+            # ``min_height``
+            # and ``max_tilt`` are running extrema over the section between the
+            # platforms; the gait ratios are measured over the same window.
+            posture_seen = getattr(env, "_plum_posture_seen", None)
+            min_height = getattr(env, "_plum_min_height", None)
+            max_tilt_run = getattr(env, "_plum_max_tilt", None)
+            posture_ok = getattr(env, "_plum_posture_ok", None)
+            if isinstance(posture_seen, torch.Tensor) and isinstance(min_height, torch.Tensor):
+                on_course = posture_seen[env_ids][plum_mask]
+                if bool(on_course.any()):
+                    min_h = min_height[env_ids][plum_mask][on_course]
+                    plum_diag["plum_min_height_mean"] = float(min_h.mean())
+                    plum_diag["plum_min_height_min"] = float(min_h.min())
+                    if isinstance(max_tilt_run, torch.Tensor):
+                        plum_diag["plum_max_tilt_mean"] = float(
+                            max_tilt_run[env_ids][plum_mask][on_course].mean()
+                        )
+                    if isinstance(posture_ok, torch.Tensor):
+                        plum_diag["plum_posture_pass_frac"] = float(
+                            posture_ok[env_ids][plum_mask][on_course].float().mean()
+                        )
+                    for key, attr in (
+                        ("plum_contact_frac", "_plum_contact_frac"),
+                        ("plum_support_lt2_frac", "_plum_support_lt2_frac"),
+                        ("plum_foot_air_max_mean", "_plum_foot_air_max"),
+                        # Landings after a real flight, between the platforms:
+                        # the direct "stepping, not rolling/groping" count.
+                        ("plum_step_count_mean", "_plum_step_count"),
+                    ):
+                        value = getattr(env, attr, None)
+                        if isinstance(value, torch.Tensor):
+                            plum_diag[key] = float(
+                                value[env_ids][plum_mask][on_course].mean()
+                            )
 
     if not hasattr(terrain, "_adaptive_initialized"):
         n_types = len(sub_names)

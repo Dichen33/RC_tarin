@@ -23,6 +23,13 @@ TASK_TO_RUN_NAME = {
     "Robot-Go2W-Gap-v0": "go2w_gap",
     "Robot-Go2W-HighWall-v0": "go2w_high_wall",
     "Robot-Go2W-Mixed-v0": "go2w_mixed",
+    "Robot-2027RC-Flat-v0": "rc2027_flat",
+    "Robot-2027RC-Rough-v0": "rc2027_rough",
+    "Robot-2027RC-Step-v0": "rc2027_step",
+    "Robot-2027RC-PlumBlossom-v0": "rc2027_plum_blossom",
+    "Robot-2027RC-Gap-v0": "rc2027_gap",
+    "Robot-2027RC-HighWall-v0": "rc2027_high_wall",
+    "Robot-2027RC-Mixed-v0": "rc2027_mixed",
 }
 
 
@@ -42,6 +49,23 @@ def _configure_local_warp_cache() -> None:
 
 def _has_arg(args: list[str], name: str) -> bool:
     return any(arg == name or arg.startswith(f"{name}=") for arg in args)
+
+
+def _apply_cuda_graph_override() -> None:
+    """Honor MINIDOG_CUDA_GRAPH=0 by disabling mjlab's CUDA graph capture.
+
+    mjlab enables graphs automatically (CUDA + Warp mempool + driver >= 12.4)
+    and exposes no config flag. Every captured graph (step/forward/reset/sense)
+    keeps its own temporary pool, and the dominant buffer ``epa_face`` grows as
+    nworld*nconmax*406*4 B, which exhausts a 48 GiB card at 20480 envs with the
+    default nconmax=128 while graph executables are being instantiated. Disabling
+    only changes launch overhead, not physics: identical kernels, no graph.
+    """
+    if os.environ.get("MINIDOG_CUDA_GRAPH", "1") != "0":
+        return
+    from mjlab.sim.sim import Simulation
+
+    Simulation._should_use_cuda_graph = lambda self: False
 
 
 def _get_arg_value(args: list[str], name: str) -> str | None:
@@ -119,12 +143,14 @@ def main() -> None:
             args += ["--agent.resume", "True"]
 
     _configure_local_warp_cache()
+    _apply_cuda_graph_override()
 
     # MJLab's CLI discovers built-in tasks itself, but local native packages
     # must be imported explicitly so their registration hooks run before the
     # argument parser builds its task choices.
     importlib.import_module("minidog_native")
     importlib.import_module("go2w_native")
+    importlib.import_module("rc2027_native")
 
     run_name = _get_arg_value(args, "--agent.run-name") or _default_run_name(task)
 
@@ -144,6 +170,10 @@ def main() -> None:
 
     sys.argv = ["train", task, *args, *injected]
     print(f"[MiniDog] model output root: {MJLAB_ROOT / 'model' / run_name}")
+    print(
+        "[MiniDog] CUDA graphs: "
+        + ("off (MINIDOG_CUDA_GRAPH=0)" if os.environ.get("MINIDOG_CUDA_GRAPH") == "0" else "on (mjlab default)")
+    )
     if stage_checkpoint:
         print(f"[MiniDog] stage transfer: {stage_transfer} <- {checkpoint}")
     train_module.main()

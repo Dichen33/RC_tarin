@@ -45,11 +45,49 @@ def _shape(value: object) -> str:
     return type(value).__name__
 
 
+def _apply_cuda_graph_override() -> None:
+    """Honor MINIDOG_CUDA_GRAPH=0 by disabling mjlab's CUDA graph capture.
+
+    Mirrors train_native.py so the preflight exercises the same launch mode as
+    training; see that function for why graphs are disabled on the 48 GiB card.
+    """
+    if os.environ.get("MINIDOG_CUDA_GRAPH", "1") != "0":
+        return
+    from mjlab.sim.sim import Simulation
+
+    Simulation._should_use_cuda_graph = lambda self: False
+
+
+def _warp_mempool_report(device: str) -> str:
+    """Warp-side mempool usage; high-water marks the collision scratch peak."""
+    try:
+        import warp as wp
+
+        wp_device = wp.get_device(device)
+        current = wp.get_mempool_used_mem_current(wp_device) / 2**20
+        high = wp.get_mempool_used_mem_high(wp_device) / 2**20
+        return f"current={current:.0f}MiB high={high:.0f}MiB"
+    except Exception:
+        return "unavailable"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run a small native MJLab environment smoke test.")
     parser.add_argument("--task", default="Robot-PlumBlossom-v0")
     parser.add_argument("--num-envs", type=int, default=4)
     parser.add_argument("--steps", type=int, default=2)
+    parser.add_argument(
+        "--nconmax",
+        type=int,
+        default=None,
+        help="Override SimulationCfg.nconmax (contact pool per world; mjwarp default when unset).",
+    )
+    parser.add_argument(
+        "--njmax",
+        type=int,
+        default=None,
+        help="Override SimulationCfg.njmax (constraint rows per world; mjwarp default when unset).",
+    )
     parser.add_argument(
         "--device",
         default=None,
@@ -61,9 +99,12 @@ def main() -> int:
 
     import minidog_native  # noqa: F401  # Registers the MiniDog tasks.
     import go2w_native  # noqa: F401  # Registers the Go2W tasks.
+    import rc2027_native  # noqa: F401  # Registers the 2027RC tasks.
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
     from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
+
+    _apply_cuda_graph_override()
 
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -71,6 +112,10 @@ def main() -> int:
 
     cfg = load_env_cfg(args.task)
     cfg.scene.num_envs = args.num_envs
+    if args.nconmax is not None:
+        cfg.sim.nconmax = args.nconmax
+    if args.njmax is not None:
+        cfg.sim.njmax = args.njmax
     cfg.seed = 42
 
     env = None
@@ -78,9 +123,15 @@ def main() -> int:
         print(f"task={args.task}")
         print(f"device={device}")
         print(f"num_envs={args.num_envs}")
+        print(
+            f"sim_nconmax={cfg.sim.nconmax} sim_njmax={cfg.sim.njmax} "
+            f"ccd_iterations={cfg.sim.mujoco.ccd_iterations}"
+        )
+        print(f"cuda_graph={os.environ.get('MINIDOG_CUDA_GRAPH', '1') != '0'}")
         env = ManagerBasedRlEnv(cfg=cfg, device=device)
 
         observations, _ = env.reset()
+        print(f"warp_mempool={_warp_mempool_report(device)}")
         if not isinstance(observations, dict):
             raise RuntimeError(f"reset returned unexpected observations: {type(observations).__name__}")
         required_groups = {"actor_proprio", "actor_radar", "critic"}
@@ -89,7 +140,9 @@ def main() -> int:
         if not _is_finite(observations):
             raise RuntimeError("reset observations contain NaN or Inf")
 
-        frame_dim = 57 if "Go2W" in args.task else 47
+        # Go2W and 2027RC are both 16-DoF wheeled quadrupeds sharing the 57-value
+        # proprio frame; the point-foot MiniDog uses 47.
+        frame_dim = 57 if ("Go2W" in args.task or "2027RC" in args.task) else 47
         expected_shapes = {
             "actor_proprio": (env.num_envs, frame_dim * 6),
             "actor_radar": (env.num_envs, 403),

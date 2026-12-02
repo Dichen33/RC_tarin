@@ -6,7 +6,7 @@ from minidog_native.mdp.rewards import *  # noqa: F401,F403
 # ``import *`` skips underscore-prefixed names, so the shared helpers have to be
 # imported explicitly once here instead of inside every reward function.
 from minidog_native.mdp.rewards import _contact_flags
-from go2w_native.robot_cfg import GO2W_FOOT_BODY_NAMES, WHEEL_OFFSETS
+from go2w_native.robot_cfg import WHEEL_OFFSETS, WHEEL_RADIUS
 from mjlab.entity import Entity
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.tasks.velocity import mdp as velocity_mdp
@@ -26,6 +26,71 @@ OBSTACLE_TERRAIN_NAMES = (
     "rough_plum_blossom",
     "flat_high_wall",
 )
+
+
+def _top_face_support(
+    env,
+    sensor_name: str = "feet_ground_contact",
+    min_normal_z: float = 0.5,
+) -> torch.Tensor:
+    """Per-foot flags for contacts that actually *support* the wheel.
+
+    ``_contact_flags`` counts every contact with the terrain body, which includes
+    the vertical side face of a stepping stone.  A wheel jammed against a cube
+    side therefore satisfied ``plum_airborne`` / ``plum_gait_plan`` and was scored
+    as support, so the belly-crawl/wedge gait in the recorded L6 video paid no
+    "not enough wheels down" penalty.  A supporting contact has a normal that is
+    mostly vertical (``|n_z| > min_normal_z``); a side-face contact is horizontal,
+    and a wheel balanced on a cube edge sits around 45 deg, i.e. below the
+    threshold.
+
+    The sensor reports the normal in the global frame, pointing primary -> secondary
+    (wheel -> terrain), so a wheel resting on a top face has ``n_z ~ -1`` and the
+    sign is dropped by ``abs``.  If the ``normal`` field is not configured the
+    helper falls back to the old any-contact semantics rather than silently
+    reporting "no support".
+    """
+    from mjlab.sensor import ContactSensor
+
+    from minidog_native.mdp.rewards import _contract_column_order
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    found = sensor.data.found
+    if found is None:
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    normal = getattr(sensor.data, "normal", None)
+    if normal is None:
+        contact = (found > 0).float()
+        while contact.ndim > 2:
+            contact = torch.mean(contact, dim=-1)
+        supported = contact > 0.0
+    else:
+        num_slots = max(int(getattr(sensor.cfg, "num_slots", 1)), 1)
+        found = found.reshape(found.shape[0], -1, num_slots)
+        normal = normal.reshape(normal.shape[0], -1, num_slots, 3)
+        supported = ((found > 0) & (torch.abs(normal[..., 2]) > float(min_normal_z))).any(dim=-1)
+    # Align columns to the cfg pattern order so ``_foot_prefix_index`` (which is
+    # derived from that pattern) indexes the same wheel as this tensor.
+    order = _contract_column_order(sensor)
+    if order is not None:
+        supported = supported[:, order]
+    return supported
+
+
+def _foot_prefix_index(env, sensor_name: str) -> dict[str, int]:
+    """Map each wheel's corner prefix (FL/FR/RL/RR) to its contact column.
+
+    The contact tensor's columns follow the sensor's primary body pattern, so the
+    index is derived from that pattern rather than a hardcoded robot constant.
+    This keeps the diagonal-support terms robot-agnostic: go2w names its wheel
+    bodies ``FL_foot`` and 2027RC names them ``FL_wheel_Link``, but both split to
+    the same ``FL`` prefix in the same order.
+    """
+    sensor = env.scene[sensor_name]
+    pattern = sensor.cfg.primary.pattern
+    if isinstance(pattern, str):
+        pattern = (pattern,)
+    return {name.split("_")[0]: i for i, name in enumerate(pattern)}
 
 
 def wheel_mode_leg_activity_l2(
@@ -102,10 +167,13 @@ def obstacle_feet_air_time(
 ) -> torch.Tensor:
     """Enable swing reward only on a terrain row that contains an obstacle.
 
-    ``threshold_max`` is deliberately short (0.20 s).  The course must be crossed
-    by placing one wheel at a time; a longer flight is a jump, and a jump cannot
-    be aimed at a 0.20 m cube.  Rewarding air time beyond a deliberate step would
-    pay the policy for hopping instead of stepping.
+    mjlab's ``feet_air_time`` is a dense window count: it pays a wheel once per
+    flight while the current air time is inside ``(threshold_min, threshold_max)``
+    and stops when the flight leaves the window, so a leg parked in the air
+    cannot keep collecting.  ``threshold_max`` is therefore a *cap*, not a
+    target: 0.35 s covers the slow placement swing seen in the reference
+    crossing, while a longer flight simply stops paying.  A jump cannot be aimed
+    at a 0.20 m cube, so the weight stays below the placement terms.
 
     Wheels remain the default locomotion mode.  At low rows a generated
     obstacle may still be effectively flat (for example a zero-height stair),
@@ -555,6 +623,35 @@ def plum_overhang_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
     return value * obstacle_row_mask(env).float()
 
 
+def plum_wheel_on_ground_penalty(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+    wheel_radius: float = WHEEL_RADIUS,
+    height_fraction: float = 0.5,
+) -> torch.Tensor:
+    """Dense penalty for every wheel resting on the floor beside the stones.
+
+    The termination rule (``fell_off_course``) only fails a crossing once at least
+    half the wheels touch the floor at once -- that is the competition *floor*,
+    deliberately relaxed so a single misstep does not starve exploration.  This
+    term keeps the *ceiling* pressure: each individual wheel on the floor is
+    penalized every step, so the optimum is zero floor contact, not merely
+    "avoid a two-wheel fall".  It uses the same axle-height test as the
+    termination (a wheel on a stone sits one wheel radius above the platform top,
+    a wheel on the floor one wheel radius above the patch floor; half the platform
+    height separates the two), so reward and termination agree on what "ground"
+    means.  Returns the per-env count of wheels on the floor.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    terrain = getattr(env.scene, "terrain", None)
+    if terrain is None or terrain.terrain_types is None:
+        return torch.zeros(env.num_envs, device=env.device)
+    foot_z = asset.data.body_link_pos_w[:, asset_cfg.body_ids, 2]
+    floor_threshold = env.scene.env_origins[:, 2] * float(height_fraction) + wheel_radius
+    on_floor = foot_z <= floor_threshold[:, None] + 1.0e-6
+    return on_floor.float().sum(dim=1) * obstacle_row_mask(env).float()
+
+
 def plum_next_foothold(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg,
@@ -592,7 +689,7 @@ def plum_next_foothold(
         asset.data.body_link_pos_w[:, asset_cfg.body_ids, :2]
         - env.scene.env_origins[:, None, :2]
     )
-    contact = _contact_flags(env, sensor_name)[:, : foot_xy.shape[1]] > 0.0
+    contact = _contact_flags(env, sensor_name, asset_cfg)[:, : foot_xy.shape[1]] > 0.0
 
     centers_t = torch.tensor(centers, dtype=torch.float, device=env.device)      # (B, 2)
     dx = centers_t[None, None, :, 0] - foot_xy[:, :, None, 0]                    # (N, F, B)
@@ -631,7 +728,11 @@ def plum_next_foothold(
     return torch.clamp(progress, min=0.0, max=1.0) * 4.0 * mask.float()
 
 
-def _build_gait_plan_table(env: ManagerBasedRlEnv, bins: int = 271) -> torch.Tensor | None:
+def _build_gait_plan_table(
+    env: ManagerBasedRlEnv,
+    bins: int = 271,
+    wheel_offsets: dict[str, tuple[float, float]] = WHEEL_OFFSETS,
+) -> torch.Tensor | None:
     """Precompute, per course row, which diagonal the reference plan wants.
 
     This is the cheap form of "MCTS search over contact sequences": for a fixed
@@ -651,7 +752,7 @@ def _build_gait_plan_table(env: ManagerBasedRlEnv, bins: int = 271) -> torch.Ten
     centers = getattr(course_cfg, "block_centers", None) if course_cfg is not None else None
     if not centers or not hasattr(course_cfg, "block_size_range"):
         return None
-    offsets = WHEEL_OFFSETS
+    offsets = wheel_offsets
     upper = [(float(x), float(y)) for x, y in centers if float(y) > 0.0]
     lower = [(float(x), float(y)) for x, y in centers if float(y) < 0.0]
     rows = int(terrain.terrain_origins.shape[0])
@@ -683,6 +784,8 @@ def plum_gait_plan(
     env: ManagerBasedRlEnv,
     sensor_name: str = "feet_ground_contact",
     difficulty_threshold: float = 0.0,
+    min_normal_z: float = 0.5,
+    wheel_offsets: dict[str, tuple[float, float]] = WHEEL_OFFSETS,
 ) -> torch.Tensor:
     """Penalize deviating from the precomputed reference diagonal.
 
@@ -705,16 +808,16 @@ def plum_gait_plan(
         return zeros
     table = getattr(env, "_plum_gait_plan_table", None)
     if table is None:
-        table = _build_gait_plan_table(env)
+        table = _build_gait_plan_table(env, wheel_offsets=wheel_offsets)
         if table is None:
             return zeros
         env._plum_gait_plan_table = table
-    contact = _contact_flags(env, sensor_name) > 0.0
+    contact = _top_face_support(env, sensor_name, min_normal_z)
     if contact.shape[1] < 4:
         return zeros
-    index = {name: i for i, name in enumerate(GO2W_FOOT_BODY_NAMES)}
-    diagonal_a = contact[:, index["FL_foot"]] & contact[:, index["RR_foot"]]
-    diagonal_b = contact[:, index["FR_foot"]] & contact[:, index["RL_foot"]]
+    index = _foot_prefix_index(env, sensor_name)
+    diagonal_a = contact[:, index["FL"]] & contact[:, index["RR"]]
+    diagonal_b = contact[:, index["FR"]] & contact[:, index["RL"]]
 
     asset: Entity = env.scene["robot"]
     body_x = asset.data.root_link_pos_w[:, 0] - env.scene.env_origins[:, 0]
@@ -731,6 +834,7 @@ def plum_support_pair(
     env: ManagerBasedRlEnv,
     sensor_name: str = "feet_ground_contact",
     difficulty_threshold: float = 0.0,
+    min_normal_z: float = 0.5,
 ) -> torch.Tensor:
     """Penalize a stance that has no *complete* diagonal support pair.
 
@@ -746,12 +850,12 @@ def plum_support_pair(
     real geometry there is no statically valid reference to march to, while the
     structural preference is always meaningful.
     """
-    contact = _contact_flags(env, sensor_name) > 0.0
+    contact = _top_face_support(env, sensor_name, min_normal_z)
     if contact.shape[1] < 4:
         return torch.zeros(env.num_envs, device=env.device)
-    index = {name: i for i, name in enumerate(GO2W_FOOT_BODY_NAMES)}
-    fl, fr = index["FL_foot"], index["FR_foot"]
-    rl, rr = index["RL_foot"], index["RR_foot"]
+    index = _foot_prefix_index(env, sensor_name)
+    fl, fr = index["FL"], index["FR"]
+    rl, rr = index["RL"], index["RR"]
     diagonal_a = contact[:, fl] & contact[:, rr]      # FL + RR
     diagonal_b = contact[:, fr] & contact[:, rl]      # FR + RL
     missing_diagonal = ~(diagonal_a | diagonal_b)
@@ -825,6 +929,7 @@ def plum_airborne_penalty(
     env: ManagerBasedRlEnv,
     sensor_name: str = "feet_ground_contact",
     min_contacts: int = 2,
+    min_normal_z: float = 0.5,
 ) -> torch.Tensor:
     """Penalize having fewer than ``min_contacts`` wheels on a surface.
 
@@ -834,8 +939,13 @@ def plum_airborne_penalty(
     the robot is hopping or falling, neither of which can be aimed at a 0.20 m
     cube.  ``min_contacts = 2`` keeps the required two-point gait legal while
     making a flight phase expensive.
+
+    ``_top_face_support`` is what makes "in contact" mean "supported": a wheel
+    pressed against the side of a cube is not carrying the robot, and the old
+    any-terrain-contact test counted it, which is why the wedge crawl seen on the
+    recorded L6 video never triggered this penalty.
     """
-    contact = _contact_flags(env, sensor_name)
+    contact = _top_face_support(env, sensor_name, min_normal_z)
     count = (contact > 0.0).float().sum(dim=1)
     deficit = torch.clamp(float(min_contacts) - count, min=0.0)
     return deficit * obstacle_row_mask(env).float()

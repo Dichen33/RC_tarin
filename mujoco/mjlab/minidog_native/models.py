@@ -86,7 +86,12 @@ class AMERadarEncoder(nn.Module):
             raise ValueError(f"Expected {expected} height samples, got {height_scan.shape[-1]}")
 
         batch_size = height_scan.shape[0]
-        height_map = height_scan.reshape(batch_size, 1, *self.map_shape)
+        # Ray grids flatten lateral-major (y slowest), so reshape to (W, H) then
+        # transpose to (H, W) to keep axis2=forward aligned with the coordinate
+        # channels; a naive (H, W) reshape scrambles the map.
+        height_map = height_scan.reshape(
+            batch_size, 1, self.map_shape[1], self.map_shape[0]
+        ).transpose(2, 3)
         coordinates = self.coordinates.unsqueeze(0).expand(batch_size, -1, -1, -1)
         if self.use_return_mask:
             # ODIN1-style no-return samples are encoded as the clipped maximum

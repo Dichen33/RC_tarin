@@ -27,12 +27,16 @@ def fell_off_course(
     soft_max_step: int = 0,
     recovery_steps: int = 0,
 ) -> torch.Tensor:
-    """Terminate once a wheel touches the ground beside the stepping stones.
+    """Terminate once at least half the wheels touch the ground beside the stones.
 
     The competition course is a set of 0.20 m cubes standing on a flat floor, so
     a robot that misses a stone simply lands on the ground and could drive on
-    underneath the course.  "Must not fall off" is therefore a rule, not
-    geometry: a wheel resting on the ground means the crossing has failed.
+    underneath the course.  The judging rule fails a crossing only when at least
+    half the feet (``>= ceil(n_feet / 2)``, i.e. 2 of 4 wheels) rest on the floor
+    at once; a single wheel dipping into a gap is tolerated.  That relaxed floor
+    is for exploration only -- the dense ``plum_wheel_on_ground`` reward still
+    penalizes every individual floor contact, so the policy is pushed toward the
+    ceiling of zero floor contact rather than merely avoiding a two-wheel fall.
 
     A wheel standing on a stone has its axle ``platform_height + wheel_radius``
     above the patch floor, while a wheel on the floor sits at ``wheel_radius``.
@@ -94,8 +98,12 @@ def fell_off_course(
         env.scene.env_origins[:, 2] * float(height_fraction) + wheel_radius
     )
     foot_z = asset.data.body_link_pos_w[:, asset_cfg.body_ids, 2]
-    on_floor = (foot_z <= floor_threshold[:, None] + 1.0e-6).any(dim=1)
-    fell = active & on_floor
+    on_floor = foot_z <= floor_threshold[:, None] + 1.0e-6
+    # Competition floor: fail only when at least half the wheels are on the floor
+    # simultaneously (ceil(n/2), i.e. 2 of 4).  A single wheel down is tolerated
+    # here but still penalized by the plum_wheel_on_ground reward (the ceiling).
+    min_fell_feet = (on_floor.shape[1] + 1) // 2
+    fell = active & (on_floor.sum(dim=1) >= min_fell_feet)
     if recovery_steps <= 0:
         return fell
 
